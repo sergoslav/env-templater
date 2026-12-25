@@ -16,3 +16,6 @@
 
 dist/
 tmp/
+/.env
+/env-templater
+/.env.preview

@@ -1,146 +1,121 @@
 package main
 
 import (
-	"bufio"
+	"errors"
 	"flag"
 	"fmt"
-	"gopkg.in/yaml.v3"
-	"io/ioutil"
 	"log"
 	"os"
+	"path/filepath"
 	"strings"
+
+	"gopkg.in/yaml.v3"
 )
 
-type yamlConfig struct {
-	Configs struct {
-		RemoveExtraEnv bool `yaml:"removeExtraEnv"`
-	} `yaml:"configs"`
-	Environment []struct {
-		Name      string            `yaml:"name"`
-		Replacers map[string]string `yaml:"replacers"`
-	} `yaml:"environment"`
+type environment struct {
+	Name      string            `yaml:"name"`
+	Replacers map[string]string `yaml:"replacers"`
 }
 
 func main() {
-	//get flags
-	sourceFile := flag.String("s", ".env.template", "the name of the source .env file.")
-	destFile := flag.String("d", ".env", "the name of the new file that will be created or overwritten.")
+	source := flag.String("s", ".env.template", "source template")
+	dest := flag.String("d", ".env", "output file to create or replace")
 	env := flag.String("e", "dev", "environment name")
-	configFile := flag.String("c", ".env-templater.yaml", "templater config .yaml file")
+	config := flag.String("c", ".env-templater.yaml", "YAML configuration")
 	flag.Parse()
-
-	// fmt.Println("t:", *t)
-	// fmt.Println("sourceFile:", *sourceFile)
-	// fmt.Println("destFile:", *destFile)
-	// fmt.Println("env:", *env)
-	// fmt.Println("conf:", *configFile)
-	// if len(*configFile) < 1000 {
-	// 	os.Exit(0)
-	// }
-
-	//load yaml config
-	configs, err := getConfig(*configFile)
-	if err != nil {
+	if err := generate(*config, *source, *dest, *env); err != nil {
 		log.Fatal(err)
 	}
-	// fmt.Printf("%+v\n", configs)
+	fmt.Printf("Generated %s for %s\n", *dest, *env)
+}
 
-	// Открываем исходный файл
-	source, err := os.Open(*sourceFile)
+func generate(config, source, dest, env string) error {
+	data, err := os.ReadFile(config)
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
-	defer source.Close()
-
-	// Создаем или перезаписываем новый файл
-	dest, err := os.Create(*destFile)
+	var cfg struct {
+		Environment []environment `yaml:"environment"`
+	}
+	if err := yaml.Unmarshal(data, &cfg); err != nil {
+		return fmt.Errorf("%s: %w", config, err)
+	}
+	template, err := os.ReadFile(source)
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
-	defer dest.Close()
+	result, err := render(string(template), cfg.Environment, env)
+	if err != nil {
+		return fmt.Errorf("%s: %w", config, err)
+	}
 
-	// Проходим по каждой строке исходного файла и записываем измененные строки в новый файл
-	scanner := bufio.NewScanner(source)
-	for scanner.Scan() {
-		line := scanner.Text()
-		newLine, ok := getLine(line, configs, *env)
-		if ok {
-			fmt.Fprintln(dest, newLine)
+	info, err := os.Lstat(dest)
+	if err == nil {
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("%s: expected a regular output file", dest)
 		}
+		for _, path := range []string{source, config} {
+			input, err := os.Stat(path)
+			if err != nil {
+				return err
+			}
+			if os.SameFile(info, input) {
+				return fmt.Errorf("output would overwrite input %s", path)
+			}
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
 
-	// Проверяем наличие ошибок при сканировании исходного файла
-	if err := scanner.Err(); err != nil {
-		log.Fatal(err)
+	// Keep the previous output intact until the new file is complete.
+	f, err := os.CreateTemp(filepath.Dir(dest), ".env-*")
+	if err != nil {
+		return err
 	}
-
-	fmt.Println("Env file `" + *destFile + "` generated. Env:`" + *env + "`")
+	defer os.Remove(f.Name())
+	_, writeErr := f.WriteString(result)
+	if err := errors.Join(writeErr, f.Close()); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), dest)
 }
 
-func getConfig(configFile string) (yamlConfig, error) {
-	configs := yamlConfig{}
-
-	// Открываем исходный файл
-	// if len(configFile) == 0 {
-	// 	configFile = DefaultConfigFile
-	// }
-	yfile, err := ioutil.ReadFile(configFile)
-	if err != nil {
-		log.Fatal(err)
-		return configs, err
-	}
-
-	err = yaml.Unmarshal([]byte(yfile), &configs)
-	if err != nil {
-		log.Fatalf("error: %v", err)
-		return configs, err
-	}
-
-	// fmt.Printf("%+v\n", configs)
-
-	return configs, nil
-}
-
-func getLine(line string, configs yamlConfig, env string) (string, bool) {
-	if len(line) == 0 {
-		return line, true
-	}
-
-	//process prefix
-	for _, eName := range getEnvNames(configs) {
-		if strings.HasPrefix(line, eName) {
-			if eName == env {
-				line = strings.TrimPrefix(line, eName+"-")
-			} else {
-				return "", false
+func render(template string, envs []environment, name string) (string, error) {
+	prefixes := make(map[string]bool)
+	var pairs []string
+	for _, env := range envs {
+		prefix := env.Name + "-"
+		if env.Name == "" || prefixes[prefix] {
+			return "", fmt.Errorf("empty or duplicate environment name %q", env.Name)
+		}
+		prefixes[prefix] = true
+		if env.Name == name {
+			for key, value := range env.Replacers {
+				pairs = append(pairs, "{{"+key+"}}", value)
 			}
 		}
 	}
-
-	//process replace
-	for old, new := range getReplacers(configs, env) {
-		old = "{{" + old + "}}"
-		line = strings.Replace(line, old, new, -1)
+	selected := name + "-"
+	if !prefixes[selected] {
+		return "", fmt.Errorf("unknown environment %q", name)
 	}
-
-	return line, true
-}
-
-func getEnvNames(config yamlConfig) []string {
-	var names []string
-	for _, env := range config.Environment {
-		names = append(names, env.Name)
-	}
-	return names
-}
-
-func getReplacers(config yamlConfig, env string) map[string]string {
-	for _, cEnv := range config.Environment {
-		if cEnv.Name == env {
-			return cEnv.Replacers
+	replacer := strings.NewReplacer(pairs...)
+	var output strings.Builder
+	for template != "" {
+		var line string
+		line, template, _ = strings.Cut(template, "\n")
+		line = strings.TrimSuffix(line, "\r")
+		// Prefer dev-us- over dev- regardless of configuration order.
+		match := ""
+		for prefix := range prefixes {
+			if len(prefix) > len(match) && strings.HasPrefix(line, prefix) {
+				match = prefix
+			}
+		}
+		if match == "" || match == selected {
+			output.WriteString(replacer.Replace(line[len(match):]))
+			output.WriteByte('\n')
 		}
 	}
-
-	log.Fatal("env not found in yamp config")
-	return nil
+	return output.String(), nil
 }

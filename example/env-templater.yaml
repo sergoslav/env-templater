@@ -1,6 +1,3 @@
-configs:
-  removeExtraEnv: true
-
 environment:
   - name: dev
     replacers:
