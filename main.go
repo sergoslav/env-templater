@@ -4,12 +4,14 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"log"
+	"io"
 	"os"
 	"path/filepath"
+	"regexp"
+	"runtime/debug"
 	"strings"
 
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v3"
 )
 
 type environment struct {
@@ -17,38 +19,97 @@ type environment struct {
 	Replacers map[string]string `yaml:"replacers"`
 }
 
-func main() {
-	source := flag.String("s", ".env.template", "source template")
-	dest := flag.String("d", ".env", "output file to create or replace")
-	env := flag.String("e", "dev", "environment name")
-	config := flag.String("c", ".env-templater.yaml", "YAML configuration")
-	flag.Parse()
-	if err := generate(*config, *source, *dest, *env); err != nil {
-		log.Fatal(err)
+var version = "dev"
+
+func buildVersion() string {
+	if version == "dev" {
+		if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" && info.Main.Version != "(devel)" {
+			return info.Main.Version
+		}
 	}
-	fmt.Printf("Generated %s for %s\n", *dest, *env)
+	return version
 }
 
-func generate(config, source, dest, env string) error {
-	data, err := os.ReadFile(config)
+func main() {
+	if err := run(os.Args[1:], os.Stdout); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return
+		}
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+
+func run(args []string, out io.Writer) error {
+	flags := flag.NewFlagSet("env-templater", flag.ContinueOnError)
+	option := func(short, long, value, help string) *string {
+		p := flags.String(long, value, help)
+		flags.StringVar(p, short, value, "alias for --"+long)
+		return p
+	}
+	source := option("s", "source", ".env.template", "source template")
+	dest := option("d", "dest", ".env", "output file to create or replace")
+	env := option("e", "env", "dev", "environment name")
+	config := option("c", "config", ".env-templater.yaml", "YAML configuration")
+	preview := flags.Bool("dry-run", false, "print rendered output without writing a file")
+	strict := flags.Bool("strict", false, "fail on unresolved placeholders")
+	showVersion := flags.Bool("version", false, "print version and exit")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if flags.NArg() != 0 {
+		return errors.New("unexpected positional arguments")
+	}
+	if *showVersion {
+		_, err := fmt.Fprintln(out, "env-templater", buildVersion())
+		return err
+	}
+	result, err := generate(*config, *source, *env, *strict)
 	if err != nil {
 		return err
+	}
+	if *preview {
+		_, err = io.WriteString(out, result)
+		return err
+	}
+	if err := save(*config, *source, *dest, result); err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(out, "Generated %s for %s\n", *dest, *env)
+	return err
+}
+
+var placeholder = regexp.MustCompile(`{{[^{}\r\n]*}}`)
+
+func generate(config, source, env string, strict bool) (string, error) {
+	data, err := os.ReadFile(config)
+	if err != nil {
+		return "", err
 	}
 	var cfg struct {
 		Environment []environment `yaml:"environment"`
 	}
 	if err := yaml.Unmarshal(data, &cfg); err != nil {
-		return fmt.Errorf("%s: %w", config, err)
+		return "", fmt.Errorf("%s: %w", config, err)
 	}
 	template, err := os.ReadFile(source)
 	if err != nil {
-		return err
+		return "", err
 	}
 	result, err := render(string(template), cfg.Environment, env)
 	if err != nil {
-		return fmt.Errorf("%s: %w", config, err)
+		return "", fmt.Errorf("%s: %w", config, err)
 	}
 
+	if strict {
+		if token := placeholder.FindString(result); token != "" {
+			return "", fmt.Errorf("unresolved placeholder %s", token)
+		}
+	}
+	return result, nil
+}
+
+func save(config, source, dest, result string) error {
 	info, err := os.Lstat(dest)
 	if err == nil {
 		if !info.Mode().IsRegular() {

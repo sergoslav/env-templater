@@ -6,7 +6,7 @@ and include lines only where they apply.
 
 ## Try it locally
 
-From the repository root with Go 1.20 or newer, run
+From the repository root with Go 1.26 or newer, run
 
 ```sh
 go run . -c example/env-templater.yaml -s example/.env.template -e debug -d .env.preview
@@ -19,10 +19,11 @@ with the generated files for [debug](example/.env.debug) and [dev](example/.env.
 ## Install
 
 ```sh
-go install github.com/sergoslav/env-templater@latest
+go install .
 ```
 
-To install the current checkout, use `go install .`. Make sure the Go binary
+Run this from the checkout for the features described here. To install the latest
+release, use `go install github.com/sergoslav/env-templater@latest`. Make sure the Go binary
 directory is on your `PATH`.
 
 ## Create your own template
@@ -62,10 +63,22 @@ Run `env-templater` without flags to switch back to `dev`.
 
 | Flag | Default | Purpose |
 | --- | --- | --- |
-| `-c` | `.env-templater.yaml` | YAML configuration |
-| `-s` | `.env.template` | Input template |
-| `-e` | `dev` | Environment name, case-sensitive |
-| `-d` | `.env` | Output file in an existing directory |
+| `-c`, `--config` | `.env-templater.yaml` | YAML configuration |
+| `-s`, `--source` | `.env.template` | Input template |
+| `-e`, `--env` | `dev` | Environment name, case-sensitive |
+| `-d`, `--dest` | `.env` | Output file in an existing directory |
+| `--dry-run` | off | Write only the rendered text to stdout and ignore the destination |
+| `--strict` | off | Fail before writing if a `{{...}}` placeholder remains in the output |
+| `--version` | off | Print the build version and exit without reading inputs |
+
+Preview the production configuration without replacing your local file.
+
+```sh
+env-templater --env prod --dry-run --strict
+```
+
+Preview output may contain secrets. Strict mode checks retained comments and
+replacement values too. Empty replacement values are valid.
 
 ## Rendering rules
 
